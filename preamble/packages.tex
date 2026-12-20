@@ -1,3 +1,7 @@
+\usepackage{fontspec}
+\setmainfont{cmunrm}[Extension=.otf, BoldFont=cmunbx, ItalicFont=cmunti, BoldItalicFont=cmunbi]
+\setsansfont{cmunss}[Extension=.otf, BoldFont=cmunsx, ItalicFont=cmunsi, BoldItalicFont=cmunso]
+\setmonofont{FreeMono}[Extension=.otf, BoldFont=FreeMonoBold, ItalicFont=FreeMonoOblique, BoldItalicFont=FreeMonoBoldOblique, Scale=0.85]
 \usepackage{graphicx}
 \usepackage[bulgarian]{babel}
 \usepackage{biblatex}
@@ -10,3 +14,10 @@
 \usepackage{booktabs}
 \usepackage[most]{tcolorbox}
 \usepackage{float}
+\usepackage{caption}
+\usepackage{needspace}
+\usepackage{minted}
+\setminted{fontsize=\small, breaklines, frame=lines, framesep=2mm}
+\renewcommand{\listingscaption}{Листинг}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}

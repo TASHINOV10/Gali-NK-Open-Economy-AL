@@ -1,0 +1,435 @@
+\chapter{Програмна реализация}
+\label{app:code}
+
+Пълният код на експеримента е в тетрадката \texttt{experiment/citr\_test.ipynb} на \url{https://github.com/TASHINOV10/Gali-NK-Open-Economy-AL}. Кодът е написан на Julia 1.11 с пакетите \texttt{LinearAlgebra}, \texttt{Printf}, \texttt{Random} и \texttt{Plots}. Тук са дадени функциите, използвани в глава~\ref{ch:experiment}, в реда, в който се използват. Кодът за графиките е само в тетрадката.
+
+\section{Модел и равновесие}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Калибрация и производни параметри}
+\label{lst:calib}
+\begin{minted}{julia}
+# Shock innovations: Galí (2008), p. 174
+σ_a, σ_star = 0.0071, 0.0078
+corr_ay     = 0.3
+
+Σ_ε = [σ_a^2                 corr_ay*σ_a*σ_star;
+       corr_ay*σ_a*σ_star    σ_star^2]
+L_ε = cholesky(Symmetric(Σ_ε)).L
+
+# Galí (2008), p. 174
+function calib(; σ = 1.0, η = 1.0, γ = 1.0, φ = 3.0, α = 0.4,
+                 β = 0.99, θ = 0.75, ρ_a = 0.66, ρ_star = 0.86)
+    ρ      = -log(β)
+    P      = [ρ_a 0.0; 0.0 ρ_star]
+    λ      = (1 - β*θ)*(1 - θ)/θ
+    ω      = σ*γ + (1 - α)*(σ*η - 1)
+    Θ      = ω - 1
+    σ_α    = σ/(1 + α*Θ)
+    κ_α    = λ*(σ_α + φ)
+    Γ_a    = (1 + φ)/(σ_α + φ)
+    Γ_star = -α*Θ*σ_α/(σ_α + φ)
+    ψ_a    = -σ_α*Γ_a*(1 - ρ_a)
+    ψ_star = α*Θ*σ_α*φ/(σ_α + φ)
+    return (; σ, η, γ, φ, α, β, θ, ρ_a, ρ_star, ρ, P,
+              λ, ω, Θ, σ_α, κ_α, Γ_a, Γ_star, ψ_a, ψ_star)
+end
+
+# Llosa & Tuesta (2008), Table 1, p. 1040
+open_params = (σ = 5.0, η = 1.5, γ = 1.0)
+
+p_gali = calib()
+p_open = calib(; open_params...)
+\end{minted}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Матрично представяне на модела}
+\label{lst:build_system}
+\begin{minted}{julia}
+# rule = :DITR: i_t = ρ + φπ π_H,t (Galí 2008, p. 173), for the Table 7.1 check
+function build_system(p; φπ = 1.5, rule = :CITR)
+
+    αφ = (rule == :CITR) ? p.α * φπ : 0.0         # coefficient on Δs_t in the rule
+
+    A0 = [ 1.0      0.0    1/p.σ_α    0.0 ;       # DIS (38), p. 165
+          -p.κ_α    1.0    0.0        0.0 ;       # NKPC (37), p. 164
+           0.0     -φπ     1.0       -αφ  ;       # CITR, p. 173
+          -p.σ_α    0.0    0.0        1.0 ]       # terms of trade (29), p. 161
+
+    A1 = [ 1.0    1/p.σ_α    0.0    0.0 ;
+           0.0    p.β        0.0    0.0 ;
+           0.0    0.0        0.0    0.0 ;
+           0.0    0.0        0.0    0.0 ]
+
+    A_m1 = zeros(4, 4)
+    A_m1[3, 4] = -αφ                              # s_{t-1} in the CITR
+
+    A2 = [ p.ψ_a/p.σ_α     p.ψ_star*(p.ρ_star - 1)/p.σ_α ;   # natural rate (39), p. 165
+           0.0             0.0 ;
+           0.0             0.0 ;
+           p.σ_α*p.Γ_a     p.σ_α*(p.Γ_star - 1) ]
+
+    A3 = [p.ρ/p.σ_α; 0.0; p.ρ; 0.0]
+
+    M  = A0 \ A1
+    D  = A0 \ A_m1
+    N  = A0 \ A2
+    K  = A0 \ A3
+
+    return (; A0, A1, A_m1, A2, A3, M, D, N, K, P = p.P)
+end
+\end{minted}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Равновесие с рационални очаквания (QZ разлагане)}
+\label{lst:solve_ree}
+\begin{minted}{julia}
+# REE (MSV solution):  Y_t = ā + b Y_{t-1} + c Z_t
+function solve_ree(sys)
+    n  = 4
+    In = Matrix(1.0I, n, n)
+    Zn = zeros(n, n)
+
+    # b: stable solution of  M b² - b + D = 0  via QZ on X_t = (Y_{t-1}, Y_t)
+    A = [Zn   In ;
+         -sys.D   In]
+    B = [In   Zn ;
+         Zn   sys.M]
+    F = schur(A, B)
+    stable = abs.(F.α) .< abs.(F.β)              # roots inside the unit circle
+    F = ordschur(F, stable)                      # stable roots first
+    b = F.Z[n+1:2n, 1:n] / F.Z[1:n, 1:n]         # b = Z21 Z11⁻¹
+
+    # ā:  (I - Mb - M) ā = K
+    a = (In - sys.M*b - sys.M) \ sys.K
+
+    # c:  column by column, (I - Mb - P_jj M) c_j = N_j
+    c = zeros(n, 2)
+    for j in 1:2
+        c[:, j] = (In - sys.M*b - sys.P[j, j]*sys.M) \ sys.N[:, j]
+    end
+
+    n_stable = count(stable)
+    return (; a, b, c, n_stable)
+end
+\end{minted}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Стандартни отклонения от стационарното състояние}
+\label{lst:std_table}
+\begin{minted}{julia}
+# Standard deviations (%) of the reported variables in the REE
+function std_table(p, ree)
+    n, m = 4, 2
+    k = n + m                                  # ξ_t = (y_t, z_t) has 6 elements
+
+    # law of motion:  ξ_t = F ξ_{t-1} + G ε_t
+    F = [ree.b          ree.c * p.P ;
+         zeros(m, n)    p.P         ]
+    G = [ree.c ;
+         Matrix(1.0I, m, m)]
+
+    # stack (ξ_t, ξ_{t-1}) so that Δs_t can be computed
+    Fs = [F                    zeros(k, k) ;
+          Matrix(1.0I, k, k)   zeros(k, k) ]
+    Gs = [G ;
+          zeros(k, m)]
+
+    # stationary variance:  Σ = Fs Σ Fs' + Gs Σ_ε Gs'
+    Σ = reshape((I - kron(Fs, Fs)) \ vec(Gs * Σ_ε * Gs'), 2k, 2k)
+
+    # positions 1-6: (ỹ, π_H, i, s, a, y*) at t;  positions 7-12: the same at t-1
+    unit(j) = [pos == j ? 1.0 : 0.0 for pos in 1:2k]
+    Δs = unit(4) - unit(10)
+
+    variables = [
+        ("output",               unit(1) + p.Γ_a*unit(5) + p.Γ_star*unit(6)),
+        ("domestic inflation",   unit(2)),
+        ("CPI inflation",        unit(2) + p.α*Δs),
+        ("nominal rate",         unit(3)),
+        ("terms of trade",       unit(4)),
+        ("nominal depreciation", Δs + unit(2)),
+    ]
+    return [(name, 100 * sqrt(w' * Σ * w)) for (name, w) in variables]
+end
+\end{minted}
+
+\section{E-устойчивост}
+
+\needspace{12\baselineskip}
+\captionof{listing}{T-mapping и E-устойчивост}
+\label{lst:e_stability}
+\begin{minted}{julia}
+# T-map under the information set (1, y_{t-1}, z_t)
+function T_map(sys, a, b, c)
+    In = Matrix(1.0I, 4, 4)
+    Ta = sys.K + sys.M * (In + b) * a
+    Tb = sys.M * b^2 + sys.D
+    Tc = sys.M * (b*c + c*sys.P) + sys.N
+    return Ta, Tb, Tc
+end
+
+# E-stability: largest real part of the eigenvalues of DT - I, for each block
+function e_stability(sys, ree)
+    M, b = sys.M, ree.b
+    I4 = Matrix(1.0I, 4, 4)
+    I2 = Matrix(1.0I, 2, 2)
+
+    DT_a = M * (I4 + b)
+    DT_b = kron(b', M) + kron(I4, M*b)
+    DT_c = kron(sys.P', M) + kron(I2, M*b)
+
+    max_re(DT) = maximum(real.(eigvals(DT - I)))
+    re_a, re_b, re_c = max_re(DT_a), max_re(DT_b), max_re(DT_c)
+    max_all = max(re_a, re_b, re_c)
+    return (; re_a, re_b, re_c, max_all, stable = max_all < 0)
+end
+\end{minted}
+
+\section{Учене чрез RLS}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Убеждения на агентите и начални условия}
+\label{lst:rls_beliefs}
+\begin{minted}{julia}
+# REE as beliefs: rows (constant, s_{t-1}, a_t, y*_t), columns (ỹ, π_H, i, s)
+function ree_beliefs(ree)
+    return [ree.a' ;          # constants
+            ree.b[:, 4]' ;    # coefficients on s_{t-1}
+            ree.c' ]          # coefficients on a_t and y*_t
+end
+
+# beliefs (4×4) to MSV form (a, b, c); only the s_{t-1} column of b is estimated
+function msv_from_beliefs(φ)
+    a = φ[1, :]
+    b = zeros(4, 4);  b[:, 4] = φ[2, :]
+    c = Matrix(φ[3:4, :]')
+    return a, b, c
+end
+
+# initial beliefs: constants of ỹ and π_H 0.005 above the REE, all slopes 0
+function initial_beliefs(φ̄)
+    φ̂_0 = copy(φ̄)
+    φ̂_0[1, 1:2] .+= 0.005
+    φ̂_0[2:4, :] .= 0.0
+    return φ̂_0
+end
+
+# R0 = E[x_t x_t'] at the REE, x_t = (1, s_{t-1}, a_t, y*_t)
+function R0_at_ree(sys, ree)
+    F = [ree.b          ree.c * sys.P ;
+         zeros(2, 4)    sys.P         ]
+    G = [ree.c ;
+         Matrix(1.0I, 2, 2)]
+    S = reshape((I - kron(F, F)) \ vec(G * Σ_ε * G'), 6, 6)   # Var(y_t, z_t)
+
+    var_s   = S[4, 4]                  # Var(s_{t-1})
+    var_z   = S[5:6, 5:6]              # Var(z_t)
+    cov_s_z = sys.P * S[5:6, 4]        # Cov(z_t, s_{t-1})
+
+    return [1.0          0.0        0.0   0.0 ;
+            0.0          var_s      cov_s_z'  ;
+            zeros(2)     cov_s_z    var_z     ]
+end
+\end{minted}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Симулация на ученето чрез RLS}
+\label{lst:simulate_rls}
+\begin{minted}{julia}
+function simulate_rls(sys, ree, φ̂_0; T = 20_000, N0 = 10, seed = 2026)
+    rng  = MersenneTwister(seed)
+    φ̂    = copy(φ̂_0)
+    R    = R0_at_ree(sys, ree)
+    z    = zeros(2)
+    y    = zeros(4)                    # y_{t-1}, start at the steady state
+    hist = zeros(T, 4, 4)              # beliefs over time
+
+    for t in 1:T
+        # shocks realised and observed
+        z = sys.P * z + L_ε * randn(rng, 2)
+        x = [1.0; y[4]; z]             # regressors (1, s_{t-1}, a_t, y*_t)
+
+        # forecast with beliefs from t-1, then ALM
+        â, b̂, ĉ = msv_from_beliefs(φ̂)
+        Ey = (I + b̂) * â + b̂^2 * y + (b̂ * ĉ + ĉ * sys.P) * z
+        y  = sys.K + sys.M * Ey + sys.D * y + sys.N * z
+
+        # RLS update
+        γ = 1 / (t + N0)
+        R = R + γ * (x * x' - R)
+        φ̂ = φ̂ + γ * (R \ x) * (y - φ̂' * x)'
+
+        hist[t, :, :] = φ̂
+    end
+    return hist
+end
+\end{minted}
+
+\section{Скорост на ученето и анализ на чувствителност}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Скорост на ученето: ODE на E-устойчивостта и тримесечия до 90\% от ученето}
+\label{lst:speed}
+\begin{minted}{julia}
+# T-map in belief form (uses T_map from the E-stability cell)
+function T_beliefs(sys, φ)
+    a, b, c = msv_from_beliefs(φ)
+    Ta, Tb, Tc = T_map(sys, a, b, c)
+    return [Ta' ; Tb[:, 4]' ; Tc']
+end
+
+# E-stability ODE dφ/dτ = T(φ) - φ, RK4 in learning time; beliefs at τ_t = log((t + N0)/N0)
+function solve_ode(sys, φ̂_0; T = 100_000, N0 = 10, h = 1e-3)
+    f(φ) = T_beliefs(sys, φ) - φ
+    φ, τ = copy(φ̂_0), 0.0
+    path = zeros(T, 4, 4)
+    for t in 1:T
+        while τ + h <= log((t + N0)/N0)
+            k1 = f(φ)
+            k2 = f(φ + h/2 * k1)
+            k3 = f(φ + h/2 * k2)
+            k4 = f(φ + h * k3)
+            φ  = φ + h/6 * (k1 + 2k2 + 2k3 + k4)
+            τ += h
+        end
+        path[t, :, :] = φ
+    end
+    return path
+end
+
+# first quarter after which the distance stays below `level`
+function quarters_until(d; level = 0.1)
+    last_above = findlast(d .>= level)
+    if last_above === nothing
+        return 1
+    elseif last_above == length(d)
+        return missing                      # not reached within T
+    else
+        return last_above + 1
+    end
+end
+
+# distance from the REE under RLS and under the E-stability ODE, for a calibration p and φ_π
+function speed_run(p, φπ; T = 100_000, N0 = 10)
+    sys = build_system(p; φπ)
+    ree = solve_ree(sys)
+    φ̄   = ree_beliefs(ree)
+    φ̂_0 = initial_beliefs(φ̄)
+    gap_0 = norm(φ̂_0 - φ̄)
+    distance(path) = [norm(path[t, :, :] - φ̄) / gap_0 for t in 1:T]
+
+    d_rls = distance(simulate_rls(sys, ree, φ̂_0; T, N0))
+    d_ode = distance(solve_ode(sys, φ̂_0; T, N0))
+
+    return (; φπ, max_re = e_stability(sys, ree).max_all, d_rls, d_ode)
+end
+\end{minted}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Анализ на чувствителност}
+\label{lst:sensitivity}
+\begin{minted}{julia}
+function learning_speed(p; φπ = 1.5, T = 100_000)
+    sys  = build_system(p; φπ)
+    ree  = solve_ree(sys)
+    φ̄    = ree_beliefs(ree)
+    φ̂_0  = initial_beliefs(φ̄)
+    path = solve_ode(sys, φ̂_0; T)
+    d    = [norm(path[t, :, :] - φ̄) / norm(φ̂_0 - φ̄) for t in 1:T]
+    return (; unique = ree.n_stable == 4, quarters = quarters_until(d))
+end
+
+function open_with(name, value)
+    params = Dict(:σ => 5.0, :η => 1.5)
+    params[name] = value
+    return calib(; params...)
+end
+
+nan_if_missing(x) = ismissing(x) ? NaN : x
+
+ranges = [
+    (:σ,      "σ",    1.0:0.5:5.0),
+    (:η,      "η",    1.0:0.25:2.0),
+    (:γ,      "γ",    1.0:0.25:2.0),
+    (:φ,      "φ",    1.0:0.5:5.0),
+    (:α,      "α",    0.2:0.05:0.6),
+    (:θ,      "θ",    0.5:0.05:0.85),
+    (:ρ_a,    "ρ_a",  0.5:0.05:0.9),
+    (:ρ_star, "ρ_y*", 0.6:0.05:0.95),
+]
+
+curves = Dict()
+
+for (name, label, values) in ranges
+    q = Float64[]
+    for v in values
+        r = learning_speed(open_with(name, v))
+        push!(q, r.unique ? nan_if_missing(r.quarters) : NaN)
+    end
+    curves[name] = (values, q)
+end
+
+φπ_values = 1.5:0.25:3.0
+q = [nan_if_missing(learning_speed(p_open; φπ = v).quarters) for v in φπ_values]
+curves[:φπ] = (φπ_values, q)
+\end{minted}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Нова калибрация}
+\label{lst:fastest}
+\begin{minted}{julia}
+function fastest(name)
+    values, q = curves[name]
+    q_clean = [isnan(x) ? Inf : x for x in q]
+    return values[argmin(q_clean)]
+end
+
+p_fast = calib(σ = fastest(:σ), η = fastest(:η), γ = fastest(:γ), φ = fastest(:φ),
+               θ = fastest(:θ), ρ_a = fastest(:ρ_a), ρ_star = fastest(:ρ_star))
+φπ_fast = fastest(:φπ)
+
+println("σ = ", p_fast.σ, ", η = ", p_fast.η, ", γ = ", p_fast.γ, ", φ = ", p_fast.φ,
+        ", α = ", p_fast.α, ", θ = ", p_fast.θ, ", ρ_a = ", p_fast.ρ_a,
+        ", ρ_star = ", p_fast.ρ_star, ", φ_π = ", φπ_fast)
+
+sys_fast = build_system(p_fast; φπ = φπ_fast)
+ree_fast = solve_ree(sys_fast)
+es_fast  = e_stability(sys_fast, ree_fast)
+
+@printf("ω = %.2f,  stable roots = %d,  max Re = %.4f\n", p_fast.ω, ree_fast.n_stable, es_fast.max_all)
+
+if ree_fast.n_stable == 4 && es_fast.stable
+    r = speed_run(p_fast, φπ_fast; T = 20_000)
+    println("quarters ODE: ", show_q(quarters_until(r.d_ode)))
+    println("quarters RLS: ", show_q(quarters_until(r.d_rls)))
+else
+    println("REE not unique or not E-stable")
+end
+\end{minted}
+
+\section{Импулсни реакции}
+
+\needspace{12\baselineskip}
+\captionof{listing}{Импулсни реакции при фиксирани убеждения}
+\label{lst:irf}
+\begin{minted}{julia}
+# Impulse response for fixed beliefs φ: response to z_0 = shock, in % deviations
+function irf(sys, φ, shock; H = 20)
+    coef = T_beliefs(sys, φ)                   # ALM implied by the beliefs: y_t = coef' x_t
+
+    function path(z0)
+        z, y = z0, zeros(4)
+        Y = zeros(H + 1, 4)
+        for h in 0:H
+            x = [1.0; y[4]; z]                 # (1, s_{t-1}, a_t, y*_t)
+            y = coef' * x
+            Y[h + 1, :] = y
+            z = sys.P * z                      # no further shocks
+        end
+        return Y
+    end
+
+    return 100 * (path(shock) - path(zeros(2)))    # shocked minus unshocked path
+end
+\end{minted}
